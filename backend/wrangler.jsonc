@@ -1,0 +1,21 @@
+{
+  "$schema": "https://developers.cloudflare.com/workers/wrangler/schema.json",
+  "name": "smart-inventory-api",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-11-28",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "id": "REPLACE_WITH_HYPERDRIVE_ID"
+    }
+  ],
+  "vars": {
+    "NODE_ENV": "production",
+    "COOKIE_SECURE": "true",
+    "CORS_ORIGIN": "https://smart-inventory-harsha-6f44.vercel.app",
+    "ALLOW_PUBLIC_REGISTRATION": "false",
+    "DISABLE_CACHE": "true"
+  }
+}
