@@ -11,9 +11,7 @@ for cmd in pg_dump pg_restore psql; do
   }
 done
 
-# Refuse to merge into a non-empty target. This prevents accidental duplicate
-# inventory rows and makes the import safe to retry only after manual review.
-TARGET_COUNTS="$(psql "$SUPABASE_DATABASE_URL" -v ON_ERROR_STOP=1 -Atqc "
+COUNTS_SQL="
   SELECT
     (SELECT count(*) FROM public.users) || ',' ||
     (SELECT count(*) FROM public.categories) || ',' ||
@@ -22,10 +20,12 @@ TARGET_COUNTS="$(psql "$SUPABASE_DATABASE_URL" -v ON_ERROR_STOP=1 -Atqc "
     (SELECT count(*) FROM public.alert_logs) || ',' ||
     (SELECT count(*) FROM public.vehicles) || ',' ||
     (SELECT count(*) FROM public.deliveries);
-")"
+"
 
-if [[ "$TARGET_COUNTS" != "0,0,0,0,0,0,0" ]]; then
-  echo "Refusing import: target tables are not empty (users,categories,items,transactions,alerts,vehicles,deliveries = $TARGET_COUNTS)." >&2
+# Refuse to merge into a non-empty target.
+TARGET_BEFORE="$(psql "$SUPABASE_DATABASE_URL" -v ON_ERROR_STOP=1 -Atqc "$COUNTS_SQL")"
+if [[ "$TARGET_BEFORE" != "0,0,0,0,0,0,0" ]]; then
+  echo "Refusing import: destination application tables are not empty (users,categories,items,transactions,alerts,vehicles,deliveries = $TARGET_BEFORE)." >&2
   exit 1
 fi
 
@@ -57,4 +57,17 @@ pg_restore \
   --dbname="$SUPABASE_DATABASE_URL" \
   "$DUMP_FILE"
 
-echo "Import completed. Verify row counts and audit-chain integrity before switching traffic."
+# Set SERIAL sequences to the imported maximum IDs so future inserts cannot collide.
+psql "$SUPABASE_DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+SELECT setval(pg_get_serial_sequence('public.users', 'id'), COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM public.users;
+SELECT setval(pg_get_serial_sequence('public.categories', 'id'), COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM public.categories;
+SELECT setval(pg_get_serial_sequence('public.items', 'id'), COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM public.items;
+SELECT setval(pg_get_serial_sequence('public.transaction_logs', 'id'), COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM public.transaction_logs;
+SELECT setval(pg_get_serial_sequence('public.alert_logs', 'id'), COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM public.alert_logs;
+SELECT setval(pg_get_serial_sequence('public.vehicles', 'id'), COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM public.vehicles;
+SELECT setval(pg_get_serial_sequence('public.deliveries', 'id'), COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM public.deliveries;
+SQL
+
+TARGET_AFTER="$(psql "$SUPABASE_DATABASE_URL" -v ON_ERROR_STOP=1 -Atqc "$COUNTS_SQL")"
+echo "Imported counts (users,categories,items,transactions,alerts,vehicles,deliveries): $TARGET_AFTER"
+echo "Now verify the audit hash chain and foreign keys before switching traffic."
