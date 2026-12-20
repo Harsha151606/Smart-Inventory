@@ -154,8 +154,12 @@ export async function initDb() {
         BEFORE UPDATE OR DELETE ON transaction_logs
         FOR EACH ROW EXECUTE FUNCTION prevent_audit_tampering();
 
+      CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user ON refresh_tokens(user_id);
+      CREATE INDEX IF NOT EXISTS idx_consumed_by_date ON transaction_logs(created_at, item_id)
+        INCLUDE (quantity_change) WHERE action_type = 'consumed';
       CREATE INDEX IF NOT EXISTS idx_items_category ON items(category_id) WHERE is_deleted = FALSE;
       CREATE INDEX IF NOT EXISTS idx_items_active ON items(is_deleted, name);
+      CREATE INDEX IF NOT EXISTS idx_txns_recent ON transaction_logs(created_at DESC, id DESC);
       CREATE INDEX IF NOT EXISTS idx_txns_item_created ON transaction_logs(item_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_alerts_item_created ON alert_logs(item_id, created_at DESC);
     `);

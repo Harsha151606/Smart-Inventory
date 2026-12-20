@@ -1,13 +1,6 @@
 import { Router } from 'express';
 import { pool, runStockCheck } from '../db.js';
-import {
-  calculateConsumptionRate,
-  detectAnomalies,
-  forecastDemand,
-  getInsights,
-  predictDepletion,
-  suggestThreshold
-} from '../aiEngine.js';
+import { getInsights, getItemAnalytics } from '../aiEngine.js';
 import { computeAuditHash, GENESIS_HASH, safeEqualHex } from '../security.js';
 import { invalidateInventoryCache } from '../middleware/cache.js';
 
@@ -29,20 +22,12 @@ export function createAnalyticsRouter(redisClient = null) {
       if (!Number.isInteger(itemId) || itemId <= 0) {
         return res.status(400).json({ error: 'Invalid item ID' });
       }
-      const [prediction, suggestedThreshold, anomalies, forecast, consumptionRate] = await Promise.all([
-        predictDepletion(pool, itemId),
-        suggestThreshold(pool, itemId),
-        detectAnomalies(pool, itemId),
-        forecastDemand(pool, itemId, 14),
-        calculateConsumptionRate(pool, itemId, 30)
-      ]);
-      return res.json({
-        prediction,
-        suggested_threshold: suggestedThreshold,
-        anomalies,
-        forecast,
-        consumption_rate: consumptionRate
-      });
+      const { rows: [item] } = await pool.query(
+        'SELECT id, name, quantity, threshold FROM items WHERE id = $1 AND NOT is_deleted',
+        [itemId]
+      );
+      if (!item) return res.status(404).json({ error: 'Item not found' });
+      return res.json(await getItemAnalytics(pool, item));
     } catch (err) {
       return next(err);
     }
@@ -65,13 +50,14 @@ export function createAnalyticsRouter(redisClient = null) {
 
   router.get('/transactions', async (req, res, next) => {
     try {
-      const limit = Math.min(100, Math.max(1, Number(req.query.limit || 20)));
+      const requested = Number(req.query.limit);
+      const limit = Number.isInteger(requested) ? Math.min(100, Math.max(1, requested)) : 20;
       const { rows } = await pool.query(
         `SELECT t.*, i.name AS item_name, u.name AS actor_name
          FROM transaction_logs t
          JOIN items i ON t.item_id = i.id
          LEFT JOIN users u ON u.id = t.user_id
-         ORDER BY t.id DESC
+         ORDER BY t.created_at DESC, t.id DESC
          LIMIT $1`,
         [limit]
       );

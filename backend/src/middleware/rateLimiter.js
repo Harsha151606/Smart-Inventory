@@ -1,5 +1,5 @@
 /**
- * Redis-backed sliding window rate limiter middleware.
+ * Redis-backed fixed window rate limiter middleware.
  * Reads limit from process.env.RATE_LIMIT_MAX (defaults to 100).
  * Fail-open: if Redis is unavailable the request passes through.
  */
@@ -8,7 +8,7 @@ export function createRateLimiter(redisClient, { maxRequests, windowSeconds = 60
     if (!redisClient) return next();
 
     const envMax = Number.parseInt(process.env.RATE_LIMIT_MAX ?? '', 10);
-    const limit = maxRequests ?? (Number.isFinite(envMax) && envMax > 0 ? envMax : 1000);
+    const limit = maxRequests ?? (Number.isFinite(envMax) && envMax > 0 ? envMax : 100);
 
     const ip = req.ip || req.socket.remoteAddress || 'unknown';
     const key = `ratelimit:${ip}`;
@@ -17,7 +17,7 @@ export function createRateLimiter(redisClient, { maxRequests, windowSeconds = 60
       const results = await redisClient
         .multi()
         .incr(key)
-        .expire(key, windowSeconds)
+        .expire(key, windowSeconds, 'NX')
         .exec();
 
       // ioredis multi().exec() returns [[err, val], ...] or null on EXECABORT

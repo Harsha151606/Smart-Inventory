@@ -123,9 +123,9 @@ export function verifyQrPayload(rawText) {
   return { valid: true, id: parsed.id, name: parsed.name };
 }
 
-export function issueAccessToken(user) {
+export function issueAccessToken(user, sessionId) {
   return jwt.sign(
-    { sub: String(user.id), email: user.email, role: user.role, name: user.name },
+    { sub: String(user.id), sid: sessionId },
     config.jwtSecret,
     { algorithm: 'HS256', expiresIn: config.accessTokenTtlSeconds }
   );
@@ -170,22 +170,33 @@ export function clearAuthCookies(res) {
   res.clearCookie('refresh_token', { ...opts, path: '/api/auth' });
 }
 
-export function requireAuth(req, res, next) {
+// Check the live session so logout and role changes take effect immediately.
+export async function readSession(req) {
   const token = req.cookies?.access_token;
-  if (!token) {
-    return res.status(401).json({ error: 'Authentication required' });
-  }
+  if (!token) return null;
+  let claims;
   try {
-    const decoded = jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] });
-    req.user = {
-      id: Number(decoded.sub),
-      email: decoded.email,
-      role: decoded.role,
-      name: decoded.name
-    };
-    return next();
+    claims = jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] });
   } catch {
-    return res.status(401).json({ error: 'Invalid or expired session' });
+    return null;
+  }
+  if (!claims.sid || !claims.sub) return null;
+  const { rows } = await req.app.locals.db.query(
+    `SELECT u.id, u.name, u.email, u.role
+     FROM refresh_tokens t JOIN users u ON u.id = t.user_id
+     WHERE t.id = $1 AND u.id = $2 AND NOT t.revoked AND t.expires_at > NOW()`,
+    [claims.sid, claims.sub]
+  );
+  return rows[0] || null;
+}
+
+export async function requireAuth(req, res, next) {
+  try {
+    req.user = await readSession(req);
+    if (!req.user) return res.status(401).json({ error: 'Authentication required' });
+    return next();
+  } catch (err) {
+    return next(err);
   }
 }
 
@@ -204,7 +215,7 @@ export function requireCsrf(req, res, next) {
 
   const cookieToken = req.cookies?.csrf_token;
   const headerToken = req.get('x-csrf-token');
-  if (!cookieToken || !headerToken || !safeEqualHex(cookieToken, headerToken)) {
+  if (!cookieToken || cookieToken.length < 32 || !headerToken || !safeEqualHex(cookieToken, headerToken)) {
     return res.status(403).json({ error: 'Invalid CSRF token' });
   }
   return next();

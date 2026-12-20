@@ -82,6 +82,7 @@ function makeLimiter(redisClient, { windowMs, max, prefix, message }) {
 
 function buildApp(redisClient) {
   const app = express();
+  app.locals.db = pool;
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
@@ -130,6 +131,7 @@ function buildApp(redisClient) {
   app.get('/health/ready', async (_req, res) => {
     try {
       await pool.query('SELECT 1');
+      if (config.redisUrl && !redisClient) return res.status(503).json({ status: 'not_ready' });
       if (redisClient) {
         await redisClient.ping();
       }
@@ -143,28 +145,34 @@ function buildApp(redisClient) {
   app.use(createRateLimiter(redisClient));
 
   // Apply rate limit and CSRF protection across API routes
+  app.use('/api', (_req, res, next) => {
+    res.set('Cache-Control', 'private, no-store');
+    next();
+  });
   app.use('/api', apiLimiter);
   app.use('/api', requireCsrf);
 
   // Auth endpoints (public login/register/refresh/status + protected /me & /users)
   app.use('/api/auth', createAuthRouter(authLimiter));
 
+  app.use('/api', requireAuth);
+
   // Cache middleware for catalog & fleet GET routes (applied after auth)
   const cacheItems = createCacheMiddleware(redisClient, { ttlSeconds: 60, prefix: 'cache:' });
-  app.get('/api/items', requireAuth, cacheItems);
-  app.get('/api/categories', requireAuth, cacheItems);
-  app.get('/api/vehicles', requireAuth, cacheItems);
-  app.get('/api/deliveries', requireAuth, cacheItems);
+  app.get('/api/items', cacheItems);
+  app.get('/api/categories', cacheItems);
+  app.get('/api/vehicles', cacheItems);
+  app.get('/api/deliveries', cacheItems);
 
   // Idempotency middleware for inventory write routes (POST/PATCH)
-  app.use('/api', requireAuth, createIdempotencyMiddleware(redisClient));
+  app.use('/api', createIdempotencyMiddleware(redisClient));
 
   // Protected inventory & fleet endpoints
-  app.use('/api', requireAuth, createItemsRouter(redisClient));
-  app.use('/api', requireAuth, createCategoriesRouter(redisClient));
-  app.use('/api', requireAuth, createAnalyticsRouter(redisClient));
-  app.use('/api', requireAuth, createVehiclesRouter(redisClient));
-  app.use('/api', requireAuth, createDeliveriesRouter(redisClient));
+  app.use('/api', createItemsRouter(redisClient));
+  app.use('/api', createCategoriesRouter(redisClient));
+  app.use('/api', createAnalyticsRouter(redisClient));
+  app.use('/api', createVehiclesRouter(redisClient));
+  app.use('/api', createDeliveriesRouter(redisClient));
 
   // 404 fallback
   app.use((_req, res) => {

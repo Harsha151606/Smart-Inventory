@@ -1,48 +1,48 @@
-/**
- * Idempotency middleware for POST and PATCH requests.
- * Requires an `Idempotency-Key` header; caches the response in Redis for 24 h.
- * Fail-open: if Redis is unavailable the request proceeds normally.
- */
-const TTL_SECONDS = 86400; // 24 hours
+import { createHash, randomUUID } from 'node:crypto';
+
+// Only the request that acquired the reservation can publish its result.
+const finish = `
+  if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+  if ARGV[2] == '' then return redis.call('DEL', KEYS[1]) end
+  return redis.call('SET', KEYS[1], ARGV[2], 'EX', 86400)
+`;
 
 export function createIdempotencyMiddleware(redisClient) {
   return async (req, res, next) => {
     if (req.method !== 'POST' && req.method !== 'PATCH') return next();
-
-    const idempotencyKey = req.headers['idempotency-key'];
-    if (!idempotencyKey) {
-      return res.status(400).json({
-        error: 'Idempotency-Key header is required for POST and PATCH requests'
-      });
+    const key = req.get('Idempotency-Key');
+    if (!key || key.length > 255) {
+      return res.status(400).json({ error: 'Idempotency-Key must be 1 to 255 characters' });
     }
-
     if (!redisClient) return next();
 
-    const redisKey = `idempotency:${idempotencyKey}`;
+    const redisKey = `idempotency:v2:${req.user.id}:${key}`;
+    const fingerprint = createHash('sha256')
+      .update(JSON.stringify([req.method, req.originalUrl, req.body])).digest('hex');
+    const reservation = JSON.stringify({ fingerprint, pending: randomUUID() });
 
     try {
-      const cached = await redisClient.get(redisKey);
-
-      if (cached) {
-        const { statusCode, body } = JSON.parse(cached);
-        return res.status(statusCode).json(body);
+      const previous = await redisClient.set(redisKey, reservation, 'EX', 120, 'NX', 'GET');
+      if (previous) {
+        const cached = JSON.parse(previous);
+        if (cached.fingerprint !== fingerprint) {
+          return res.status(409).json({ error: 'Key already used for a different request' });
+        }
+        if (cached.pending) return res.status(409).json({ error: 'Request in progress' });
+        return res.status(cached.statusCode).json(cached.body);
       }
-
-      // Monkey-patch res.json() to intercept the response
-      const originalJson = res.json.bind(res);
-      res.json = (body) => {
-        const statusCode = res.statusCode || 200;
-        // Store in Redis (fire-and-forget; don't block the response)
-        redisClient
-          .set(redisKey, JSON.stringify({ statusCode, body }), 'EX', TTL_SECONDS)
-          .catch(() => {});
-        return originalJson(body);
-      };
-
-      return next();
     } catch {
-      // Redis unavailable — skip idempotency
+      // Keep the existing fail-open behavior during a Redis outage.
       return next();
     }
+
+    const json = res.json.bind(res);
+    res.json = body => {
+      const statusCode = res.statusCode;
+      const value = statusCode >= 500 ? '' : JSON.stringify({ fingerprint, statusCode, body });
+      redisClient.eval(finish, 1, redisKey, reservation, value).catch(() => {});
+      return json(body);
+    };
+    return next();
   };
 }

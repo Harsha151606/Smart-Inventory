@@ -13,9 +13,10 @@ export function createCacheMiddleware(redisClient, { ttlSeconds = 60, prefix = '
     }
     if (!redisClient) return next();
 
-    const cacheKey = `${prefix}${req.originalUrl}`;
-
+    // In-flight reads can only fill their own generation, even after a write.
     try {
+      const generation = await redisClient.get(`${prefix}generation`) || '0';
+      const cacheKey = `${prefix}${generation}:${req.originalUrl}`;
       const cached = await redisClient.get(cacheKey);
 
       if (cached) {
@@ -43,32 +44,11 @@ export function createCacheMiddleware(redisClient, { ttlSeconds = 60, prefix = '
   };
 }
 
-async function deleteMatchingKeys(redisClient, pattern) {
-  let cursor = '0';
-  do {
-    const [nextCursor, keys] = await redisClient.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
-    cursor = nextCursor;
-    if (keys.length > 0) {
-      await redisClient.del(...keys);
-    }
-  } while (cursor !== '0');
-}
-
-/**
- * Invalidate all cached catalog, category, and analytics Redis keys.
- * Fail-open: logs a warning if Redis is unavailable without breaking the HTTP response.
- */
+// Rotate the namespace in constant time. Old entries expire with their normal TTL.
 export async function invalidateInventoryCache(redisClient, { prefix = 'cache:' } = {}) {
   if (!redisClient) return;
-  const patterns = [
-    `${prefix}/api/items*`,
-    `${prefix}/api/categories*`,
-    `${prefix}/api/analytics*`,
-    `${prefix}/api/vehicles*`,
-    `${prefix}/api/deliveries*`
-  ];
   try {
-    await Promise.all(patterns.map((pattern) => deleteMatchingKeys(redisClient, pattern)));
+    await redisClient.incr(`${prefix}generation`);
   } catch (err) {
     console.warn('[Cache] Invalidation warning:', err.message);
   }

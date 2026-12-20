@@ -108,7 +108,12 @@ export default function ItemModal({
       sku: sku.trim(),
       description: description.trim()
     };
-    if (!isEdit) {
+    if (isEdit) {
+      // Editing metadata must not overwrite a stock movement since the form opened.
+      for (const [field, value] of Object.entries(payload)) {
+        if (value === editingItem[field]) delete payload[field];
+      }
+    } else {
       payload.auto_qr = autoQr;
     }
 
@@ -120,7 +125,7 @@ export default function ItemModal({
         method,
         body: JSON.stringify(payload)
       });
-      addToast(isEdit ? 'Item updated' : 'Item created with signed QR');
+      addToast(isEdit ? 'Item updated' : 'Item created');
       onSaved(saved, isEdit);
     } catch (err) {
       addToast(err.message || 'Failed to save item', 'error');

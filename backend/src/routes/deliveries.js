@@ -94,8 +94,9 @@ export function createDeliveriesRouter(redisClient = null) {
       data.tracking_code ||
       `TRK-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
-    const client = await pool.connect();
+    let client;
     try {
+      client = await pool.connect();
       await client.query('BEGIN');
 
       const vehicleRes = await client.query(
@@ -180,13 +181,13 @@ export function createDeliveriesRouter(redisClient = null) {
       await invalidateInventoryCache(redisClient);
       return res.status(201).json(serializeDelivery(joinedRes.rows[0]));
     } catch (err) {
-      await client.query('ROLLBACK');
+      if (client) await client.query('ROLLBACK').catch(() => {});
       if (err.code === '23505') {
         return res.status(409).json({ error: 'Tracking code already exists' });
       }
       return next(err);
     } finally {
-      client.release();
+      client?.release();
     }
   });
 
@@ -197,8 +198,9 @@ export function createDeliveriesRouter(redisClient = null) {
     const data = parseBody(deliveryStatusUpdateSchema, req, res);
     if (!data) return;
 
-    const client = await pool.connect();
+    let client;
     try {
+      client = await pool.connect();
       await client.query('BEGIN');
 
       const existingRes = await client.query(
@@ -234,10 +236,10 @@ export function createDeliveriesRouter(redisClient = null) {
       await invalidateInventoryCache(redisClient);
       return res.json(serializeDelivery(joinedRes.rows[0]));
     } catch (err) {
-      await client.query('ROLLBACK');
+      if (client) await client.query('ROLLBACK').catch(() => {});
       return next(err);
     } finally {
-      client.release();
+      client?.release();
     }
   });
 

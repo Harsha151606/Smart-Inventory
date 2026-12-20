@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   api,
+  refreshSession,
   setUnauthorizedHandler,
   fetchVehicles,
   updateVehicle,
@@ -12,16 +13,17 @@ import { buildInventoryCsv } from './utils/format.js';
 import AuthView from './components/AuthView.jsx';
 import Sidebar from './components/Sidebar.jsx';
 import DashboardView from './components/DashboardView.jsx';
-import InventoryView from './components/InventoryView.jsx';
-import DeliveryView from './components/DeliveryView.jsx';
-import VehiclesView from './components/VehiclesView.jsx';
-import AnalyticsView from './components/AnalyticsView.jsx';
-import QrVerifyView from './components/QrVerifyView.jsx';
-import ItemModal from './components/ItemModal.jsx';
-import VehicleModal from './components/VehicleModal.jsx';
-import TeamModal from './components/TeamModal.jsx';
 import ThemeToggle from './components/ThemeToggle.jsx';
 import ToastContainer from './components/ToastContainer.jsx';
+
+const InventoryView = lazy(() => import('./components/InventoryView.jsx'));
+const DeliveryView = lazy(() => import('./components/DeliveryView.jsx'));
+const VehiclesView = lazy(() => import('./components/VehiclesView.jsx'));
+const AnalyticsView = lazy(() => import('./components/AnalyticsView.jsx'));
+const QrVerifyView = lazy(() => import('./components/QrVerifyView.jsx'));
+const ItemModal = lazy(() => import('./components/ItemModal.jsx'));
+const VehicleModal = lazy(() => import('./components/VehicleModal.jsx'));
+const TeamModal = lazy(() => import('./components/TeamModal.jsx'));
 
 const PAGE_TITLES = {
   dash: 'Dashboard',
@@ -61,6 +63,7 @@ function getInitials(name) {
 export default function App() {
   const [theme, setTheme] = useState(getInitialTheme);
   const [bootstrapped, setBootstrapped] = useState(false);
+  const [startupError, setStartupError] = useState(false);
   const [authStatus, setAuthStatus] = useState(null);
   const [user, setUser] = useState(null);
 
@@ -80,6 +83,9 @@ export default function App() {
   const [insights, setInsights] = useState([]);
   const [transactions, setTransactions] = useState([]);
   const [loadingDash, setLoadingDash] = useState(false);
+  const listRequest = useRef(0);
+  const detailRequest = useRef(0);
+  const [pendingStock, setPendingStock] = useState(new Set());
   const [loadingInv, setLoadingInv] = useState(false);
 
   // Inventory filters + Zone/Table layout
@@ -131,13 +137,28 @@ export default function App() {
 
   const addToast = useCallback((message, type = 'success') => {
     const id = ++toastSeqRef.current;
-    setToasts((prev) => [...prev, { id, message, type }]);
+    setToasts((prev) => [...prev.slice(-1), { id, message, type }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3400);
   }, []);
 
   const handleSessionExpired = useCallback(() => {
+    listRequest.current++;
+    detailRequest.current++;
+    setItems([]);
+    setDashItems([]);
+    setTransactions([]);
+    setCategories([]);
+    setInsights([]);
+    setVehicles([]);
+    setDeliveries([]);
+    setDispatchVehicles([]);
+    setAuditResult(null);
+    setForecastData([]);
+    setSearch('');
+    setCategoryFilter('');
+    setStatusFilter('');
     setUser(null);
     setDrawerOpen(false);
     setItemModalOpen(false);
@@ -216,24 +237,18 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [deliverySearch]);
 
-  // Bootstrap CSRF + Auth check
+  // Status also sets the CSRF cookie and resolves an existing session.
   useEffect(() => {
     let active = true;
     async function init() {
-      await fetch('/api/auth/csrf', { credentials: 'same-origin', cache: 'no-store' }).catch(() => {});
       try {
         const status = await api('/api/auth/status');
-        if (active) setAuthStatus(status);
-      } catch {
-        // Ignore silent status error
-      }
-      try {
-        const me = await api('/api/auth/me');
-        if (active && me?.user) {
-          setUser(me.user);
-        }
-      } catch {
-        // Not signed in
+        if (!active) return;
+        setAuthStatus(status);
+        const signedIn = status.canRefresh ? await refreshSession() : status.user;
+        if (active && signedIn) setUser(signedIn);
+      } catch (err) {
+        if (active && err.status !== 401) setStartupError(true);
       }
       if (active) setBootstrapped(true);
     }
@@ -256,13 +271,11 @@ export default function App() {
     async (silent = false) => {
       if (!silent) setLoadingDash(true);
       try {
-        const [allItems, nextInsights, nextTxns] = await Promise.all([
+        const [allItems, nextTxns] = await Promise.all([
           api('/api/items'),
-          api('/api/analytics'),
           api('/api/transactions?limit=8')
         ]);
         setDashItems(allItems || []);
-        setInsights(nextInsights || []);
         setTransactions(nextTxns || []);
       } catch (err) {
         if (!silent) addToast(err.message || 'Failed to load dashboard', 'error');
@@ -275,6 +288,7 @@ export default function App() {
 
   const loadItems = useCallback(
     async (silent = false) => {
+      const request = ++listRequest.current;
       if (!silent) setLoadingInv(true);
       const params = new URLSearchParams();
       if (debouncedSearch) params.set('q', debouncedSearch);
@@ -285,11 +299,11 @@ export default function App() {
       try {
         const query = params.toString();
         const nextItems = await api(`/api/items${query ? `?${query}` : ''}`);
-        setItems(nextItems || []);
+        if (listRequest.current === request) setItems(nextItems || []);
       } catch (err) {
         if (!silent) addToast(err.message || 'Failed to load inventory', 'error');
       } finally {
-        if (!silent) setLoadingInv(false);
+        if (request === listRequest.current) setLoadingInv(false);
       }
     },
     [debouncedSearch, categoryFilter, statusFilter, sortBy, addToast]
@@ -297,16 +311,20 @@ export default function App() {
 
   const loadItemDetail = useCallback(
     async (id, { silent = false } = {}) => {
-      if (!silent) setLoadingDetail(true);
+      const request = ++detailRequest.current;
+      if (!silent) {
+        setDetailItem(null);
+        setLoadingDetail(true);
+      }
       try {
         const item = await api(`/api/items/${id}`);
-        setDetailItem(item);
+        if (request === detailRequest.current) setDetailItem(item);
         return item;
       } catch (err) {
         if (!silent) addToast(err.message || 'Failed to load item details', 'error');
         return null;
       } finally {
-        if (!silent) setLoadingDetail(false);
+        if (request === detailRequest.current) setLoadingDetail(false);
       }
     },
     [addToast]
@@ -315,7 +333,7 @@ export default function App() {
   const loadForecastForItem = useCallback(async (itemId) => {
     try {
       const data = await api(`/api/analytics/${itemId}`);
-      if (data?.forecast) {
+      if (data?.forecast && forecastItemIdRef.current === itemId) {
         setForecastData(data.forecast);
       }
     } catch {
@@ -417,34 +435,31 @@ export default function App() {
     loadDispatchResources();
   }, [user, currentView, loadDispatchResources]);
 
-  // Fetch active view data when view or filters change
+  // Only changes to the visible view's filters should trigger another request.
+  const activeLoader = {
+    dash: loadDashboard,
+    inv: loadItems,
+    vehicles: loadVehicles,
+    deliveries: loadDeliveries,
+    analytics: loadAnalytics
+  }[currentView];
+
   useEffect(() => {
-    if (!user) return;
-    if (currentView === 'dash') {
-      loadDashboard();
-    } else if (currentView === 'inv') {
-      loadItems();
-    } else if (currentView === 'vehicles') {
-      loadVehicles();
-    } else if (currentView === 'deliveries') {
-      loadDeliveries();
-    } else if (currentView === 'analytics') {
-      loadAnalytics();
-    }
-  }, [user, currentView, loadDashboard, loadItems, loadVehicles, loadDeliveries, loadAnalytics]);
+    if (user && activeLoader) activeLoader();
+  }, [user, activeLoader]);
 
   // Auto-sync active view every 20s when visible
   useEffect(() => {
     if (!user) return undefined;
     const timer = setInterval(() => {
-      if (document.hidden) return;
+      if (document.hidden || pendingStock.size) return;
       if (currentView === 'dash') loadDashboard(true);
       if (currentView === 'inv') loadItems(true);
       if (currentView === 'vehicles') loadVehicles(true);
       if (currentView === 'deliveries') loadDeliveries(true);
     }, 20000);
     return () => clearInterval(timer);
-  }, [user, currentView, loadDashboard, loadItems, loadVehicles, loadDeliveries]);
+  }, [user, currentView, loadDashboard, loadItems, loadVehicles, loadDeliveries, pendingStock]);
 
   // Refetch ONLY the active view data after mutations to avoid 429 bursts
   const refreshActiveView = useCallback(
@@ -455,11 +470,11 @@ export default function App() {
       if (currentView === 'dash') {
         await loadDashboard(true);
       } else if (currentView === 'inv') {
-        await loadItems(true);
         const inspectorId = targetItemId || selectedItemId;
-        if (inspectorId && detailItem?.id === inspectorId) {
-          await loadItemDetail(inspectorId, { silent: true });
-        }
+        await Promise.all([
+          loadItems(true),
+          inspectorId && detailItem?.id === inspectorId && loadItemDetail(inspectorId, { silent: true })
+        ]);
       } else if (currentView === 'vehicles') {
         await loadVehicles(true);
       } else if (currentView === 'deliveries') {
@@ -482,6 +497,21 @@ export default function App() {
     ]
   );
 
+  // Coalesce rapid stock adjustments and reconcile with the current filters.
+  const needsSync = useRef(false);
+  useEffect(() => {
+    if (pendingStock.size) {
+      needsSync.current = true;
+      return;
+    }
+    if (!user || !needsSync.current) return;
+    const timer = setTimeout(() => {
+      needsSync.current = false;
+      refreshActiveView();
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [user, pendingStock, refreshActiveView]);
+
   function updateLocalQuantity(itemId, nextQuantity) {
     setItems((prev) =>
       prev.map((it) => (it.id === itemId ? { ...it, quantity: nextQuantity } : it))
@@ -495,10 +525,13 @@ export default function App() {
   }
 
   async function handleQuickUpdate(item, dir) {
+    if (pendingStock.has(item.id)) return;
     const previous = item.quantity;
     const optimistic = dir === 'inc' ? previous + 1 : Math.max(0, previous - 1);
     if (optimistic === previous) return;
 
+    listRequest.current++;
+    setPendingStock(prev => new Set(prev).add(item.id));
     updateLocalQuantity(item.id, optimistic);
 
     const url = `/api/items/${item.id}/${dir === 'inc' ? 'increment' : 'decrement'}`;
@@ -508,15 +541,16 @@ export default function App() {
         body: JSON.stringify({ amount: 1 })
       });
       updateLocalQuantity(item.id, res.quantity);
-      addToast(
-        dir === 'inc'
-          ? `Added 1 unit (${res.record_hash.slice(0, 8)})`
-          : `Removed 1 unit (${res.record_hash.slice(0, 8)})`
-      );
-      await refreshActiveView(item.id);
+      addToast(`${item.name} · ${res.quantity} ${item.unit} in stock`);
     } catch (err) {
       updateLocalQuantity(item.id, previous);
       addToast(err.message || 'Stock update failed', 'error');
+    } finally {
+      setPendingStock(prev => {
+        const next = new Set(prev);
+        next.delete(item.id);
+        return next;
+      });
     }
   }
 
@@ -659,8 +693,8 @@ export default function App() {
   }
 
   async function handleExportCsv() {
-    let sourceItems = items.length ? items : dashItems;
-    if (!sourceItems.length) {
+    let sourceItems = currentView === 'inv' ? items : null;
+    if (!sourceItems) {
       try {
         sourceItems = (await api('/api/items')) || [];
       } catch (err) {
@@ -689,7 +723,8 @@ export default function App() {
     try {
       await api('/api/auth/logout', { method: 'POST', body: JSON.stringify({}) });
     } catch {
-      // Clear local session regardless
+      addToast('Sign out failed. Check your connection and retry.', 'error');
+      return;
     }
     handleSessionExpired();
     addToast('Signed out');
@@ -704,14 +739,20 @@ export default function App() {
     }
   }
 
-  const isAdmin = String(user?.role || '').toLowerCase() === 'admin';
   const pageTitle = PAGE_TITLES[currentView] || 'Smart Inventory';
 
   return (
     <>
       <ToastContainer toasts={toasts} />
 
-      {!bootstrapped ? (
+      {startupError ? (
+        <div className="auth-screen">
+          <div className="auth-card">
+            <p role="alert">Couldn’t connect to Smart Inventory.</p>
+            <button className="btn btn-primary" onClick={() => window.location.reload()}>Try again</button>
+          </div>
+        </div>
+      ) : !bootstrapped ? (
         <div className="auth-screen">
           <div className="auth-card">
             <p className="muted-text">Initializing secure session…</p>
@@ -721,6 +762,7 @@ export default function App() {
         <AuthView
           authStatus={authStatus}
           onAuthSuccess={(loggedInUser) => {
+            if (authStatus?.needsBootstrap) setAuthStatus({ needsBootstrap: false, registrationOpen: false });
             setUser(loggedInUser);
             setCurrentView('dash');
           }}
@@ -741,7 +783,6 @@ export default function App() {
           />
 
           <div className="main-wrap">
-            {/* Minimal Enterprise Top Header Bar */}
             <header className="topbar">
               <div className="topbar-left">
                 <button
@@ -761,7 +802,7 @@ export default function App() {
 
                 <h1 id="page-title" className="page-title">{pageTitle}</h1>
 
-                <div className="global-search-wrap">
+                <div className="global-search-wrap" hidden={currentView === 'inv'}>
                   <svg
                     className="global-search-icon"
                     viewBox="0 0 24 24"
@@ -807,17 +848,6 @@ export default function App() {
                   className="btn theme-toggle-btn"
                 />
 
-                {isAdmin && (
-                  <button
-                    id="btn-manage-users"
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => setTeamModalOpen(true)}
-                  >
-                    Manage Team
-                  </button>
-                )}
-
                 <div className="user-chip" title={`${user.name} (${user.role})`}>
                   <div className="user-avatar" aria-hidden="true">
                     {getInitials(user.name)}
@@ -831,15 +861,16 @@ export default function App() {
             </header>
 
             <main className="content">
+              <Suspense fallback={<div role="status" aria-label="Loading view" className="skeleton-card" />}>
               {currentView === 'dash' && (
                 <DashboardView
                   items={dashItems}
                   categories={categories}
-                  insights={insights}
                   transactions={transactions}
                   loading={loadingDash}
-                  theme={theme}
                   onAddStock={handleOpenEditModal}
+                  onAddItem={handleOpenAddItem}
+                  onInventory={() => { setSearch(''); setCategoryFilter(''); setStatusFilter(''); setCurrentView('inv'); }}
                   onSelectItem={handleSelectItem}
                 />
               )}
@@ -867,9 +898,12 @@ export default function App() {
                   theme={theme}
                   onSelectItem={handleSelectItem}
                   onCloseInspector={() => {
+                    detailRequest.current++;
+                    setLoadingDetail(false);
                     setSelectedItemId(null);
                     setDetailItem(null);
                   }}
+                  pendingStock={pendingStock}
                   onQuickUpdate={handleQuickUpdate}
                   onOpenAddItem={handleOpenAddItem}
                   onEditItem={handleOpenEditModal}
@@ -934,38 +968,45 @@ export default function App() {
               {currentView === 'scan' && (
                 <QrVerifyView onOpenItem={handleSelectItem} addToast={addToast} />
               )}
+              </Suspense>
             </main>
           </div>
 
-          <ItemModal
-            isOpen={itemModalOpen}
-            editingItem={editingItem}
-            categories={categories}
-            onClose={() => {
-              setItemModalOpen(false);
-              setEditingItem(null);
-            }}
-            onSaved={handleItemSaved}
-            onCategoryCreated={loadCategories}
-            addToast={addToast}
-          />
+          {itemModalOpen && <Suspense fallback={<div role="status" className="modal-overlay">Loading…</div>}>
+            <ItemModal
+              isOpen
+              editingItem={editingItem}
+              categories={categories}
+              onClose={() => {
+                setItemModalOpen(false);
+                setEditingItem(null);
+              }}
+              onSaved={handleItemSaved}
+              onCategoryCreated={loadCategories}
+              addToast={addToast}
+            />
+          </Suspense>}
 
-          <VehicleModal
-            isOpen={vehicleModalOpen}
-            editingVehicle={editingVehicle}
-            onClose={() => {
-              setVehicleModalOpen(false);
-              setEditingVehicle(null);
-            }}
-            onSaved={handleVehicleSaved}
-            addToast={addToast}
-          />
+          {vehicleModalOpen && <Suspense fallback={<div role="status" className="modal-overlay">Loading…</div>}>
+            <VehicleModal
+              isOpen
+              editingVehicle={editingVehicle}
+              onClose={() => {
+                setVehicleModalOpen(false);
+                setEditingVehicle(null);
+              }}
+              onSaved={handleVehicleSaved}
+              addToast={addToast}
+            />
+          </Suspense>}
 
-          <TeamModal
-            isOpen={teamModalOpen}
-            onClose={() => setTeamModalOpen(false)}
-            addToast={addToast}
-          />
+          {teamModalOpen && <Suspense fallback={<div role="status" className="modal-overlay">Loading…</div>}>
+            <TeamModal
+              isOpen
+              onClose={() => setTeamModalOpen(false)}
+              addToast={addToast}
+            />
+          </Suspense>}
         </div>
       )}
     </>

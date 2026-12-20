@@ -1,4 +1,19 @@
 let unauthorizedHandler = null;
+let pendingRefresh = null;
+let sessionVersion = 0;
+
+// All requests in a burst share one refresh and one cookie rotation.
+export function refreshSession() {
+  if (!pendingRefresh) {
+    pendingRefresh = api('/api/auth/refresh', { method: 'POST' }, false)
+      .then(({ user }) => {
+        sessionVersion++;
+        return user;
+      })
+      .finally(() => { pendingRefresh = null; });
+  }
+  return pendingRefresh;
+}
 
 export function setUnauthorizedHandler(fn) {
   unauthorizedHandler = fn;
@@ -70,28 +85,20 @@ export async function api(url, opts = {}, retryAuth = true) {
     fetchOpts.body = JSON.stringify({});
   }
 
+  const version = sessionVersion;
   const res = await fetch(url, fetchOpts);
 
-  if (res.status === 401 && retryAuth && !url.startsWith('/api/auth/')) {
-    const refreshCsrf = await ensureCsrfToken();
-    const refreshed = await fetch('/api/auth/refresh', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-CSRF-Token': refreshCsrf,
-        'Idempotency-Key': generateIdempotencyKey()
-      },
-      body: JSON.stringify({})
-    });
-
-    if (refreshed.ok) {
-      return api(url, opts, false);
+  if (res.status === 401 && (!url.startsWith('/api/auth/') || /^\/api\/auth\/(me|users|logout-all)$/.test(url))) {
+    if (retryAuth) {
+      try {
+        if (version === sessionVersion) await refreshSession();
+      } catch (err) {
+        if (err.status === 401) unauthorizedHandler?.();
+        throw err;
+      }
+      return api(url, { ...opts, headers }, false);
     }
-
-    if (typeof unauthorizedHandler === 'function') {
-      unauthorizedHandler();
-    }
+    unauthorizedHandler?.();
     throw new Error('Session expired. Please sign in again.');
   }
 
@@ -100,7 +107,7 @@ export async function api(url, opts = {}, retryAuth = true) {
   try {
     payload = rawText ? JSON.parse(rawText) : {};
   } catch {
-    payload = {};
+    throw new Error(`Unexpected server response (${res.status}). Please try again.`);
   }
 
   if (!res.ok) {
@@ -109,7 +116,7 @@ export async function api(url, opts = {}, retryAuth = true) {
       payload.message ||
       (rawText && rawText.trim()) ||
       `Request failed (${res.status})`;
-    throw new Error(serverMsg);
+    throw Object.assign(new Error(serverMsg), { status: res.status });
   }
 
   return payload;

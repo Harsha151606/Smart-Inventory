@@ -6,6 +6,7 @@ export default function ItemDetailView({
   item,
   user,
   loading,
+  updating,
   theme,
   onClose,
   onQuickUpdate,
@@ -26,13 +27,19 @@ export default function ItemDetailView({
     return () => document.removeEventListener('keydown', handleKey);
   }, [confirmOpen]);
 
+  useEffect(() => {
+    if (item?.id && window.matchMedia('(max-width: 1100px)').matches) {
+      document.getElementById('view-detail')?.scrollIntoView({ block: 'start' });
+    }
+  }, [item?.id]);
+
   if (loading && !item) {
     return (
       <aside id="view-detail" className="inspector-panel" aria-label="Item Inspector">
         <div className="inspector-header">
           <div>
             <h3 className="inspector-title">Loading Item…</h3>
-            <p className="muted-text">Fetching telemetry and audit logs</p>
+            <p className="muted-text">Loading stock and recent changes</p>
           </div>
           <button
             type="button"
@@ -65,7 +72,7 @@ export default function ItemDetailView({
 
   async function handleCopyQr() {
     try {
-      await navigator.clipboard?.writeText(item.qr_data || '');
+      await navigator.clipboard.writeText(item.qr_data || '');
       addToast('Signed QR payload copied');
     } catch {
       addToast('Clipboard unavailable', 'warn');
@@ -127,7 +134,7 @@ export default function ItemDetailView({
             type="button"
             className="qty-btn"
             aria-label={`Consume 1 ${item.name}`}
-            disabled={item.quantity === 0}
+            disabled={updating || item.quantity === 0}
             onClick={() => onQuickUpdate(item, 'dec')}
           >
             -
@@ -136,6 +143,7 @@ export default function ItemDetailView({
           <button
             type="button"
             className="qty-btn"
+            disabled={updating}
             aria-label={`Restock 1 ${item.name}`}
             onClick={() => onQuickUpdate(item, 'inc')}
           >
@@ -180,7 +188,7 @@ export default function ItemDetailView({
             <strong className="tabular-nums">
               {item.prediction?.days_until_empty != null
                 ? `${item.prediction.days_until_empty} days`
-                : 'Stable'}
+                : 'No recent use'}
             </strong>
           </div>
           <div className="compact-row">

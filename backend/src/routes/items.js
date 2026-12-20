@@ -1,12 +1,7 @@
 import { Router } from 'express';
 import QRCode from 'qrcode';
 import { appendAuditLog, pool } from '../db.js';
-import {
-  detectAnomalies,
-  forecastDemand,
-  predictDepletion,
-  suggestThreshold
-} from '../aiEngine.js';
+import { getItemAnalytics } from '../aiEngine.js';
 import { requireRole, signQrPayload, verifyQrPayload } from '../security.js';
 import { invalidateInventoryCache } from '../middleware/cache.js';
 import {
@@ -48,7 +43,7 @@ export function createItemsRouter(redisClient = null) {
       const category = parsePositiveInt(req.query.category);
       const status = typeof req.query.status === 'string' ? req.query.status : '';
       const sortKey = typeof req.query.sort === 'string' ? req.query.sort : 'name';
-      const orderBy = SORT_WHITELIST[sortKey] || SORT_WHITELIST.name;
+      const orderBy = Object.hasOwn(SORT_WHITELIST, sortKey) ? SORT_WHITELIST[sortKey] : SORT_WHITELIST.name;
 
       const conditions = ['i.is_deleted = FALSE'];
       const params = [];
@@ -56,7 +51,7 @@ export function createItemsRouter(redisClient = null) {
       if (q) {
         params.push(`%${q}%`);
         const idx = params.length;
-        conditions.push(`(i.name ILIKE $${idx} OR i.sku ILIKE $${idx} OR i.description ILIKE $${idx})`);
+        conditions.push(`(i.name ILIKE $${idx} OR i.sku ILIKE $${idx} OR i.description ILIKE $${idx} OR c.name ILIKE $${idx})`);
       }
       if (category) {
         params.push(category);
@@ -88,8 +83,9 @@ export function createItemsRouter(redisClient = null) {
     const data = parseBody(itemCreateSchema, req, res);
     if (!data) return;
 
-    const client = await pool.connect();
+    let client;
     try {
+      client = await pool.connect();
       await client.query('BEGIN');
       const insertRes = await client.query(
         `INSERT INTO items (name, category_id, quantity, threshold, unit_price, unit, description, sku)
@@ -134,10 +130,10 @@ export function createItemsRouter(redisClient = null) {
       const item = itemRes.rows[0];
       return res.status(201).json({ ...item, unit_price: Number(item.unit_price) });
     } catch (err) {
-      await client.query('ROLLBACK');
+      if (client) await client.query('ROLLBACK').catch(() => {});
       return next(err);
     } finally {
-      client.release();
+      client?.release();
     }
   });
 
@@ -156,7 +152,7 @@ export function createItemsRouter(redisClient = null) {
       if (!item) return res.status(404).json({ error: 'Item not found' });
 
       const qrPayload = item.qr_data || signQrPayload(item.id, item.name);
-      const [qrImage, txnsRes, prediction, suggestedThreshold, anomalies, forecast] = await Promise.all([
+      const [qrImage, txnsRes, analytics] = await Promise.all([
         generateQrBase64(qrPayload),
         pool.query(
           `SELECT t.*, u.name AS actor_name
@@ -166,10 +162,7 @@ export function createItemsRouter(redisClient = null) {
            ORDER BY t.id DESC LIMIT 12`,
           [itemId]
         ),
-        predictDepletion(pool, itemId),
-        suggestThreshold(pool, itemId),
-        detectAnomalies(pool, itemId),
-        forecastDemand(pool, itemId, 14)
+        getItemAnalytics(pool, item)
       ]);
 
       return res.json({
@@ -178,10 +171,7 @@ export function createItemsRouter(redisClient = null) {
         qr_data: qrPayload,
         qr_image: qrImage,
         transactions: txnsRes.rows,
-        prediction,
-        suggested_threshold: suggestedThreshold,
-        anomalies,
-        forecast
+        ...analytics
       });
     } catch (err) {
       return next(err);
@@ -194,8 +184,9 @@ export function createItemsRouter(redisClient = null) {
     const data = parseBody(itemUpdateSchema, req, res);
     if (!data) return;
 
-    const client = await pool.connect();
+    let client;
     try {
+      client = await pool.connect();
       await client.query('BEGIN');
       const oldRes = await client.query(
         'SELECT * FROM items WHERE id = $1 AND is_deleted = FALSE FOR UPDATE',
@@ -248,10 +239,10 @@ export function createItemsRouter(redisClient = null) {
       const item = updatedRes.rows[0];
       return res.json({ ...item, unit_price: Number(item.unit_price) });
     } catch (err) {
-      await client.query('ROLLBACK');
+      if (client) await client.query('ROLLBACK').catch(() => {});
       return next(err);
     } finally {
-      client.release();
+      client?.release();
     }
   });
 
@@ -260,8 +251,9 @@ export function createItemsRouter(redisClient = null) {
     const itemId = parsePositiveInt(req.params.id);
     if (!itemId) return res.status(400).json({ error: 'Invalid item ID' });
 
-    const client = await pool.connect();
+    let client;
     try {
+      client = await pool.connect();
       await client.query('BEGIN');
       const rowRes = await client.query(
         'SELECT id, quantity FROM items WHERE id = $1 AND is_deleted = FALSE FOR UPDATE',
@@ -292,10 +284,10 @@ export function createItemsRouter(redisClient = null) {
       await invalidateInventoryCache(redisClient);
       return res.json({ success: true, record_hash: log.record_hash });
     } catch (err) {
-      await client.query('ROLLBACK');
+      if (client) await client.query('ROLLBACK').catch(() => {});
       return next(err);
     } finally {
-      client.release();
+      client?.release();
     }
   });
 
@@ -305,8 +297,9 @@ export function createItemsRouter(redisClient = null) {
     const data = parseBody(quantityDeltaSchema, req, res);
     if (!data) return;
 
-    const client = await pool.connect();
+    let client;
     try {
+      client = await pool.connect();
       await client.query('BEGIN');
 
       let prevQty, newQty;
@@ -364,10 +357,10 @@ export function createItemsRouter(redisClient = null) {
       await invalidateInventoryCache(redisClient);
       return res.json({ quantity: newQty, record_hash: log.record_hash });
     } catch (err) {
-      await client.query('ROLLBACK');
+      if (client) await client.query('ROLLBACK').catch(() => {});
       return next(err);
     } finally {
-      client.release();
+      client?.release();
     }
   }
 

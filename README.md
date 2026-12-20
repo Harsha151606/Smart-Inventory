@@ -29,8 +29,8 @@ flowchart LR
 - **AI Forecasting & Anomaly Detection** — Demand prediction and automatic low-stock alerts.
 - **Immutable Audit Ledger** — SHA-256 hash-chained `transaction_logs` enforced by a PostgreSQL trigger; every stock change is permanently recorded.
 - **QR Codes** — Generate HMAC-SHA256-signed QR codes per item; verify authenticity via `POST /api/qr/verify`.
-- **Rate Limiting** — Redis-backed sliding-window rate limiter (100 req / 60 s per IP), fail-open on Redis outage.
-- **Idempotency** — `Idempotency-Key` header support on POST/PATCH routes with 24-hour Redis-cached responses.
+- **Rate Limiting** — Redis-backed fixed-window rate limiter (100 req / 60 s per IP), fail-open on Redis outage.
+- **Idempotency** — `Idempotency-Key` on protected POST/PATCH routes scopes cached responses to each user for 24 hours. Reuse the same key for a retry of the same request. A different payload or a request still in progress returns 409. Duplicate protection requires Redis.
 - **Cache-Aside** — Redis cache for catalog reads (`GET /api/items`, `GET /api/categories`) with automatic invalidation.
 - **Health Probes** — Kubernetes-ready liveness and readiness endpoints.
 
@@ -139,6 +139,20 @@ Both endpoints are used by the Kubernetes deployment (`k8s/backend.yaml`) for po
 
 ## Running Tests
 
+### Analytics and workflow tests
+
+Run the dependency-free analytics tests with Node 22.
+
+```bash
+node --test tests/analytics.test.mjs
+```
+
+The workflow test needs a **disposable** local stack with Redis, caching enabled, no initial users, and public registration disabled after bootstrap. It creates an administrator with a random password, writes sample data, and signs out all test sessions. Use a new test database and discard it after the run. The test skips when the URL is absent.
+
+```bash
+DISPOSABLE_INVENTORY_URL=http://127.0.0.1:3002 node --test tests/workflow.test.mjs
+```
+
 ### Concurrency test
 
 Verifies that concurrent stock decrements never cause overselling (race condition safety):
@@ -178,6 +192,8 @@ Thresholds: p95 latency < 500 ms, error rate < 10%.
 > Run `k6 run tests/load-test.js` and fill in the results after each optimization pass.
 
 ## Security
+
+Keep first-account registration private. For production, provision the initial administrator before exposing the service, terminate HTTPS at a trusted proxy, set `COOKIE_SECURE=true`, configure the exact `CORS_ORIGIN`, and keep public registration disabled. Use independent random secrets for each environment. The API validates the active database session on authenticated requests, so logout and role changes take effect on subsequent requests.
 
 | Layer | Control |
 |-------|---------|

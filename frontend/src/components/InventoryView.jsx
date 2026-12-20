@@ -37,6 +37,7 @@ export default function InventoryView({
   theme,
   onSelectItem,
   onCloseInspector,
+  pendingStock,
   onQuickUpdate,
   onOpenAddItem,
   onEditItem,
@@ -91,7 +92,7 @@ export default function InventoryView({
             id="search-input"
             type="search"
             className="inv-search-input"
-            placeholder="Filter by name, SKU, or description..."
+            placeholder="Search items, SKUs or zones"
             aria-label="Search inventory"
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
@@ -154,6 +155,7 @@ export default function InventoryView({
             key={c.id}
             type="button"
             className={`chip tabular-nums ${String(categoryFilter) === String(c.id) ? 'active' : ''}`}
+            aria-pressed={categoryFilter === String(c.id)}
             onClick={() => onCategoryFilterChange(String(c.id))}
           >
             {`${c.name} (${c.item_count})`}
@@ -168,6 +170,7 @@ export default function InventoryView({
             key={chip.value || 'all'}
             type="button"
             className={`chip ${statusFilter === chip.value ? 'active' : ''}`}
+            aria-pressed={statusFilter === chip.value}
             onClick={() => onStatusFilterChange(chip.value)}
           >
             {chip.label}
@@ -216,7 +219,7 @@ export default function InventoryView({
                         onClick={() => onSelectItem(item.id)}
                       >
                         <td>
-                          <strong>{item.name}</strong>
+                          <button type="button" className="item-link">{item.name}</button>
                           <div className="muted-text">{item.sku || `SKU-#${item.id}`}</div>
                         </td>
                         <td>{item.category_name || 'Uncategorized'}</td>
@@ -231,7 +234,7 @@ export default function InventoryView({
                               type="button"
                               className="qty-btn"
                               aria-label={`Decrease ${item.name}`}
-                              disabled={item.quantity === 0}
+                              disabled={pendingStock.has(item.id) || item.quantity === 0}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onQuickUpdate(item, 'dec');
@@ -243,6 +246,7 @@ export default function InventoryView({
                             <button
                               type="button"
                               className="qty-btn"
+                              disabled={pendingStock.has(item.id)}
                               aria-label={`Increase ${item.name}`}
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -268,7 +272,7 @@ export default function InventoryView({
                     <div className="zone-header">
                       <h3 className="zone-title">{zone.name}</h3>
                       <span className="zone-meta">
-                        {`${zone.items.length} SKU(s) · ${totalUnits} units`}
+                        {`${zone.items.length} ${zone.items.length === 1 ? 'SKU' : 'SKUs'} · ${totalUnits} ${totalUnits === 1 ? 'unit' : 'units'}`}
                       </span>
                     </div>
 
@@ -319,7 +323,9 @@ export default function InventoryView({
         {/* Persistent Right-Side Inspector Panel */}
         {showInspector && (
           <ItemDetailView
+            key={selectedItemId}
             item={detailItem}
+            updating={pendingStock.has(selectedItemId)}
             user={user}
             loading={loadingDetail}
             theme={theme}

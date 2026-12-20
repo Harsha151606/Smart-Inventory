@@ -126,8 +126,9 @@ export function createVehiclesRouter(redisClient = null) {
       nextServiceDate = parsed.toISOString();
     }
 
-    const client = await pool.connect();
+    let client;
     try {
+      client = await pool.connect();
       await client.query('BEGIN');
       const oldRes = await client.query('SELECT * FROM vehicles WHERE id = $1 FOR UPDATE', [vehicleId]);
       const old = oldRes.rows[0];
@@ -171,13 +172,13 @@ export function createVehiclesRouter(redisClient = null) {
       await invalidateInventoryCache(redisClient);
       return res.json(serializeVehicle(updatedRes.rows[0]));
     } catch (err) {
-      await client.query('ROLLBACK');
+      if (client) await client.query('ROLLBACK').catch(() => {});
       if (err.code === '23505') {
         return res.status(409).json({ error: 'A vehicle with this plate number already exists' });
       }
       return next(err);
     } finally {
-      client.release();
+      client?.release();
     }
   });
 
@@ -185,8 +186,9 @@ export function createVehiclesRouter(redisClient = null) {
     const vehicleId = parsePositiveInt(req.params.id);
     if (!vehicleId) return res.status(400).json({ error: 'Invalid vehicle ID' });
 
-    const client = await pool.connect();
+    let client;
     try {
+      client = await pool.connect();
       await client.query('BEGIN');
       const rowRes = await client.query(
         'SELECT id, status FROM vehicles WHERE id = $1 FOR UPDATE',
@@ -217,7 +219,7 @@ export function createVehiclesRouter(redisClient = null) {
       await invalidateInventoryCache(redisClient);
       return res.json({ success: true });
     } catch (err) {
-      await client.query('ROLLBACK');
+      if (client) await client.query('ROLLBACK').catch(() => {});
       if (err.code === '23503') {
         return res.status(409).json({
           error: 'Vehicle has historical delivery records; mark as service_needed instead'
@@ -225,7 +227,7 @@ export function createVehiclesRouter(redisClient = null) {
       }
       return next(err);
     } finally {
-      client.release();
+      client?.release();
     }
   });
 

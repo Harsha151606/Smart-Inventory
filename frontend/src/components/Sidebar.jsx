@@ -35,9 +35,8 @@ function NavIcon({ name }) {
   if (name === 'deliveries') {
     return (
       <svg {...common}>
-        <path d="M12 2v20" />
-        <path d="M5 12h14" />
-        <circle cx="12" cy="12" r="9" />
+        <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 1 1 16 0Z" />
+        <circle cx="12" cy="10" r="3" />
       </svg>
     );
   }
@@ -96,7 +95,7 @@ export default function Sidebar({
   const navItems = [
     { id: 'dash', label: 'Dashboard' },
     { id: 'inv', label: 'Inventory' },
-    { id: 'deliveries', label: 'Delivery' },
+    { id: 'deliveries', label: 'Deliveries' },
     { id: 'vehicles', label: 'Vehicles' },
     { id: 'analytics', label: 'Analytics' },
     { id: 'scan', label: 'QR Verify' },
@@ -165,10 +164,12 @@ export default function Sidebar({
             </button>
           </div>
 
+          <p className="nav-section">Workspace</p>
           <nav className="side-nav">
             {navItems.map((item) => (
               <button
                 key={item.id}
+                aria-current={currentView === item.id ? 'page' : undefined}
                 type="button"
                 className={`nav-link ${currentView === item.id ? 'active' : ''}`}
                 onClick={() => handleNavClick(item.id)}
@@ -190,7 +191,10 @@ export default function Sidebar({
               onLogout();
             }}
           >
-            Sign Out
+            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
+              <path d="M10 3H3v18h7m-2-9h13m-5-5 5 5-5 5"/>
+            </svg>
+            Sign out
           </button>
         </div>
       </aside>

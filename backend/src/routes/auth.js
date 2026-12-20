@@ -9,6 +9,7 @@ import {
   hashToken,
   issueAccessToken,
   needsPasswordRehash,
+  readSession,
   requireAuth,
   requireRole,
   setAuthCookies,
@@ -20,17 +21,16 @@ import { adminCreateUserSchema, loginSchema, parseBody, registerSchema } from '.
 export function createAuthRouter(authLimiter) {
   const router = Router();
 
-  async function issueSessionTokens(user, res) {
-    const accessToken = issueAccessToken(user);
+  async function createSession(user, db = pool) {
     const rawRefresh = generateRandomToken(32);
     const refreshHash = hashToken(rawRefresh);
     const expiresAt = new Date(Date.now() + config.refreshTokenTtlDays * 86400000);
 
-    await pool.query(
-      'INSERT INTO refresh_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3)',
+    const { rows } = await db.query(
+      'INSERT INTO refresh_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3) RETURNING id',
       [user.id, refreshHash, expiresAt.toISOString()]
     );
-    setAuthCookies(res, accessToken, rawRefresh);
+    return [issueAccessToken(user, rows[0].id), rawRefresh];
   }
 
   router.get('/csrf', (req, res) => {
@@ -38,11 +38,14 @@ export function createAuthRouter(authLimiter) {
     res.json({ csrfToken: token });
   });
 
-  router.get('/status', async (_req, res, next) => {
+  router.get('/status', async (req, res, next) => {
     try {
-      const countRes = await pool.query('SELECT COUNT(*)::int AS c FROM users');
-      const needsBootstrap = Number(countRes.rows[0].c) === 0;
+      ensureCsrfCookie(req, res);
+      const user = await readSession(req);
+      const needsBootstrap = !user && !(await pool.query('SELECT 1 FROM users LIMIT 1')).rowCount;
       res.json({
+        user,
+        canRefresh: !user && Boolean(req.cookies?.refresh_token),
         needsBootstrap,
         registrationOpen: needsBootstrap || config.allowPublicRegistration
       });
@@ -56,31 +59,34 @@ export function createAuthRouter(authLimiter) {
       const data = parseBody(registerSchema, req, res);
       if (!data) return;
 
-      const countRes = await pool.query('SELECT COUNT(*)::int AS c FROM users');
-      const userCount = Number(countRes.rows[0].c);
-      if (userCount > 0 && !config.allowPublicRegistration) {
-        return res.status(403).json({
-          error: 'Public registration is disabled. Ask an administrator to create your account.'
-        });
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        // Only one transaction may decide who creates the first admin.
+        await client.query('SELECT pg_advisory_xact_lock(90422)');
+        const hasUsers = (await client.query('SELECT 1 FROM users LIMIT 1')).rowCount > 0;
+        if (hasUsers && !config.allowPublicRegistration) {
+          await client.query('ROLLBACK');
+          return res.status(403).json({ error: 'Registration is closed. Contact your administrator.' });
+        }
+        const pwHash = await hashPassword(data.password);
+        const { rows: [user] } = await client.query(
+          `INSERT INTO users (name, email, password_hash, role) VALUES ($1, $2, $3, $4)
+           RETURNING id, name, email, role, created_at`,
+          [data.name, data.email, pwHash, hasUsers ? 'staff' : 'admin']
+        );
+        const tokens = await createSession(user, client);
+        await client.query('COMMIT');
+        setAuthCookies(res, ...tokens);
+        ensureCsrfCookie(req, res);
+        return res.status(201).json({ user });
+      } catch (err) {
+        await client.query('ROLLBACK');
+        if (err.code === '23505') return res.status(409).json({ error: 'Email already registered' });
+        throw err;
+      } finally {
+        client.release();
       }
-
-      const existing = await pool.query('SELECT id FROM users WHERE email = $1', [data.email]);
-      if (existing.rows.length > 0) {
-        return res.status(409).json({ error: 'An account with this email already exists' });
-      }
-
-      const role = userCount === 0 ? 'admin' : 'staff';
-      const pwHash = await hashPassword(data.password);
-
-      const inserted = await pool.query(
-        'INSERT INTO users (name, email, password_hash, role) VALUES ($1, $2, $3, $4) RETURNING id, name, email, role, created_at',
-        [data.name, data.email, pwHash, role]
-      );
-      const user = inserted.rows[0];
-      await issueSessionTokens(user, res);
-      ensureCsrfCookie(req, res);
-
-      return res.status(201).json({ user });
     } catch (err) {
       return next(err);
     }
@@ -110,14 +116,11 @@ export function createAuthRouter(authLimiter) {
 
       const valid = await verifyPassword(user.password_hash, data.password);
       if (!valid) {
-        const attempts = user.failed_login_attempts + 1;
-        const lockedUntil =
-          attempts >= config.maxFailedLogins
-            ? new Date(Date.now() + config.lockoutMinutes * 60000).toISOString()
-            : null;
         await pool.query(
-          'UPDATE users SET failed_login_attempts = $1, locked_until = $2 WHERE id = $3',
-          [attempts, lockedUntil, user.id]
+          `UPDATE users SET failed_login_attempts = failed_login_attempts + 1,
+             locked_until = CASE WHEN failed_login_attempts + 1 >= $1
+               THEN NOW() + $2 * INTERVAL '1 minute' ELSE NULL END WHERE id = $3`,
+          [config.maxFailedLogins, config.lockoutMinutes, user.id]
         );
         return res.status(401).json({ error: 'Invalid email or password' });
       }
@@ -132,7 +135,7 @@ export function createAuthRouter(authLimiter) {
         [updatedHash, user.id]
       );
 
-      await issueSessionTokens(user, res);
+      setAuthCookies(res, ...await createSession(user));
       ensureCsrfCookie(req, res);
 
       return res.json({
@@ -169,18 +172,10 @@ export function createAuthRouter(authLimiter) {
         }
 
         await client.query('UPDATE refresh_tokens SET revoked = TRUE WHERE id = $1', [row.id]);
-        const newRawRefresh = generateRandomToken(32);
-        const newHash = hashToken(newRawRefresh);
-        const expiresAt = new Date(Date.now() + config.refreshTokenTtlDays * 86400000);
-        await client.query(
-          'INSERT INTO refresh_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3)',
-          [row.user_id, newHash, expiresAt.toISOString()]
-        );
-        await client.query('COMMIT');
-
         const user = { id: row.user_id, name: row.name, email: row.email, role: row.role };
-        const accessToken = issueAccessToken(user);
-        setAuthCookies(res, accessToken, newRawRefresh);
+        const tokens = await createSession(user, client);
+        await client.query('COMMIT');
+        setAuthCookies(res, ...tokens);
         ensureCsrfCookie(req, res);
         return res.json({ user });
       } catch (err) {
